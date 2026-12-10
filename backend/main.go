@@ -1,31 +1,32 @@
 package main
 
 import (
-	"database/sql"
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-type VPS struct {
-	ID           int     `json:"id"`
-	Name         string  `json:"name"`
-	Country      string  `json:"country"`
-	IP           string  `json:"ip"`
-	Hoster       string  `json:"hoster"`
-	PaymentDate  string  `json:"payment_date"` // YYYY-MM-DD
-	Amount       float64 `json:"amount"`
-	LastNotified string  `json:"-"`
+type Server struct {
+	ID              int     `json:"id"`
+	Name            string  `json:"name"`
+	Country         string  `json:"country"`
+	IP              string  `json:"ip"`
+	Hoster          string  `json:"hoster"`
+	PaymentDate     string  `json:"payment_date"` // YYYY-MM-DD
+	Amount          float64 `json:"amount"`
+	Currency        string  `json:"currency"`
+	DaysLeft        int     `json:"days_left"`
 }
 
-var db *sql.DB
+var db *pgxpool.Pool
 
 func main() {
 	dsn := os.Getenv("DATABASE_URL")
@@ -34,238 +35,278 @@ func main() {
 	}
 
 	var err error
-	db, err = sql.Open("postgres", dsn)
+	ctx := context.Background()
+	db, err = pgxpool.New(ctx, dsn)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatalf("Unable to connect to database: %v", err)
 	}
-	db.SetMaxOpenConns(20)
-	db.SetMaxIdleConns(5)
-	db.SetConnMaxLifetime(time.Hour)
+	defer db.Close()
 
-	for i := 0; i < 30; i++ {
-		if err = db.Ping(); err == nil {
-			break
-		}
-		log.Printf("waiting for db: %v", err)
-		time.Sleep(2 * time.Second)
-	}
-	if err != nil {
-		log.Fatal("db unreachable: ", err)
+	if err := initDB(ctx); err != nil {
+		log.Fatalf("DB init failed: %v", err)
 	}
 
-	if _, err = db.Exec(`CREATE TABLE IF NOT EXISTS vps (
-		id            SERIAL PRIMARY KEY,
-		name          TEXT NOT NULL,
-		country       TEXT NOT NULL,
-		ip            TEXT NOT NULL,
-		hoster        TEXT NOT NULL,
-		payment_date  DATE NOT NULL,
-		amount        NUMERIC(12,2) NOT NULL,
-		last_notified DATE
-	)`); err != nil {
-		log.Fatal(err)
-	}
-
-	go scheduler()
+	// Запуск фонового воркера уведомлений ntfy
+	go startNotifierWorker()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/vps", handleVPS)
-	mux.HandleFunc("/api/vps/", handleVPSByID)
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok"))
+	mux.HandleFunc("GET /api/servers", handleGetServers)
+	mux.HandleFunc("POST /api/servers", handleCreateServer)
+	mux.HandleFunc("PUT /api/servers/{id}", handleUpdateServer)
+	mux.HandleFunc("POST /api/servers/{id}/renew", handleRenewServer)
+	mux.HandleFunc("DELETE /api/servers/{id}", handleDeleteServer)
+	mux.HandleFunc("POST /api/test-ntfy", handleTestNtfy)
+
+	log.Println("Backend started on :8080")
+	if err := http.ListenAndServe(":8080", corsMiddleware(mux)); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func initDB(ctx context.Context) error {
+	query := `
+	CREATE TABLE IF NOT EXISTS vps_servers (
+		id SERIAL PRIMARY KEY,
+		name TEXT NOT NULL,
+		country TEXT NOT NULL,
+		ip TEXT NOT NULL,
+		hoster TEXT NOT NULL,
+		payment_date DATE NOT NULL,
+		amount NUMERIC(10, 2) NOT NULL,
+		currency TEXT NOT NULL DEFAULT 'RUB',
+		last_notified DATE
+	);`
+	_, err := db.Exec(ctx, query)
+	return err
+}
+
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
-
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
-	}
-	log.Printf("backend listening on :%s", port)
-	log.Fatal(http.ListenAndServe(":"+port, mux))
 }
 
-func scanVPS(rows *sql.Rows) (VPS, error) {
-	var v VPS
-	var pay time.Time
-	var last sql.NullTime
-	if err := rows.Scan(&v.ID, &v.Name, &v.Country, &v.IP, &v.Hoster, &pay, &v.Amount, &last); err != nil {
-		return v, err
-	}
-	v.PaymentDate = pay.Format("2006-01-02")
-	if last.Valid {
-		v.LastNotified = last.Time.Format("2006-01-02")
-	}
-	return v, nil
-}
-
-func handleVPS(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	switch r.Method {
-	case http.MethodGet:
-		rows, err := db.Query(`SELECT id, name, country, ip, hoster, payment_date, amount, last_notified
-			FROM vps ORDER BY payment_date`)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		defer rows.Close()
-		list := []VPS{}
-		for rows.Next() {
-			v, err := scanVPS(rows)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			list = append(list, v)
-		}
-		_ = json.NewEncoder(w).Encode(list)
-
-	case http.MethodPost:
-		var v VPS
-		if err := json.NewDecoder(r.Body).Decode(&v); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		err := db.QueryRow(`INSERT INTO vps (name, country, ip, hoster, payment_date, amount)
-			VALUES ($1,$2,$3,$4,$5::date,$6) RETURNING id`,
-			v.Name, v.Country, v.IP, v.Hoster, v.PaymentDate, v.Amount).Scan(&v.ID)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusCreated)
-		_ = json.NewEncoder(w).Encode(v)
-
-	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-	}
-}
-
-func handleVPSByID(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	id, err := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/api/vps/"))
+func handleGetServers(w http.ResponseWriter, r *http.Request) {
+	rows, err := db.Query(r.Context(), `
+		SELECT id, name, country, ip, hoster, TO_CHAR(payment_date, 'YYYY-MM-DD'), amount, currency
+		FROM vps_servers
+		ORDER BY payment_date ASC
+	`)
 	if err != nil {
-		http.Error(w, "Invalid ID", http.StatusBadRequest)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	defer rows.Close()
+
+	var servers []Server
+	today := time.Now().Truncate(24 * time.Hour)
+
+	for rows.Next() {
+		var s Server
+		if err := rows.Scan(&s.ID, &s.Name, &s.Country, &s.IP, &s.Hoster, &s.PaymentDate, &s.Amount, &s.Currency); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if t, err := time.Parse("2006-01-02", s.PaymentDate); err == nil {
+			s.DaysLeft = int(t.Sub(today).Hours() / 24)
+		}
+		servers = append(servers, s)
+	}
+	if servers == nil {
+		servers = []Server{}
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(servers)
+}
+
+func handleCreateServer(w http.ResponseWriter, r *http.Request) {
+	var s Server
+	if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if s.Currency == "" {
+		s.Currency = "RUB"
+	}
+
+	err := db.QueryRow(r.Context(), `
+		INSERT INTO vps_servers (name, country, ip, hoster, payment_date, amount, currency)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING id
+	`, s.Name, s.Country, s.IP, s.Hoster, s.PaymentDate, s.Amount, s.Currency).Scan(&s.ID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 
-	switch r.Method {
-	case http.MethodPut:
-		var v VPS
-		if err := json.NewDecoder(r.Body).Decode(&v); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		res, err := db.Exec(`UPDATE vps SET name=$1, country=$2, ip=$3, hoster=$4,
-			payment_date=$5::date, amount=$6 WHERE id=$7`,
-			v.Name, v.Country, v.IP, v.Hoster, v.PaymentDate, v.Amount, id)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			http.Error(w, "Not found", http.StatusNotFound)
-			return
-		}
-		v.ID = id
-		_ = json.NewEncoder(w).Encode(v)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(s)
+}
 
-	case http.MethodDelete:
-		if _, err := db.Exec(`DELETE FROM vps WHERE id=$1`, id); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
+func handleUpdateServer(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "invalid id", http.StatusBadRequest)
+		return
+	}
 
-	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	var s Server
+	if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	_, err = db.Exec(r.Context(), `
+		UPDATE vps_servers
+		SET name=$1, country=$2, ip=$3, hoster=$4, payment_date=$5, amount=$6, currency=$7, last_notified=NULL
+		WHERE id=$8
+	`, s.Name, s.Country, s.IP, s.Hoster, s.PaymentDate, s.Amount, s.Currency, id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// Продлить оплату на 1 месяц в один клик
+func handleRenewServer(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "invalid id", http.StatusBadRequest)
+		return
+	}
+
+	_, err = db.Exec(r.Context(), `
+		UPDATE vps_servers
+		SET payment_date = payment_date + INTERVAL '1 month', last_notified = NULL
+		WHERE id = $1
+	`, id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func handleDeleteServer(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil {
+		http.Error(w, "invalid id", http.StatusBadRequest)
+		return
+	}
+
+	_, err = db.Exec(r.Context(), `DELETE FROM vps_servers WHERE id = $1`, id)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func handleTestNtfy(w http.ResponseWriter, r *http.Request) {
+	if err := sendNtfy("Тест уведомлений VPS Tracker", "Связь с ntfy настроена успешно!"); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func startNotifierWorker() {
+	checkAndNotify()
+	ticker := time.NewTicker(1 * time.Hour)
+	for range ticker.C {
+		checkAndNotify()
 	}
 }
 
-func scheduler() {
-	warnDays := 3
-	if v := os.Getenv("WARN_DAYS"); v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			warnDays = n
-		}
-	}
+func checkAndNotify() {
 	ntfyURL := os.Getenv("NTFY_URL")
 	if ntfyURL == "" {
-		ntfyURL = "http://ntfy:80"
-	}
-	topic := os.Getenv("NTFY_TOPIC")
-	token := os.Getenv("NTFY_TOKEN")
-	if topic == "" {
-		log.Println("NTFY_TOPIC not set — notifications disabled")
-	}
-
-	ticker := time.NewTicker(time.Hour)
-	defer ticker.Stop()
-
-	checkPayments(warnDays, ntfyURL, topic, token)
-	for range ticker.C {
-		checkPayments(warnDays, ntfyURL, topic, token)
-	}
-}
-
-func checkPayments(warnDays int, ntfyURL, topic, token string) {
-	if topic == "" {
 		return
 	}
-	today := time.Now().Format("2006-01-02")
-	rows, err := db.Query(`SELECT id, name, country, ip, hoster, payment_date, amount, last_notified FROM vps`)
+
+	daysThreshold := 3
+	if v, err := strconv.Atoi(os.Getenv("NOTIFY_DAYS_BEFORE")); err == nil && v > 0 {
+		daysThreshold = v
+	}
+
+	ctx := context.Background()
+	rows, err := db.Query(ctx, `
+		SELECT id, name, hoster, ip, TO_CHAR(payment_date, 'YYYY-MM-DD'), amount, currency,
+		       (payment_date - CURRENT_DATE) AS days_left
+		FROM vps_servers
+		WHERE (payment_date - CURRENT_DATE) <= $1
+		  AND (last_notified IS NULL OR last_notified < CURRENT_DATE)
+	`, daysThreshold)
 	if err != nil {
-		log.Println("DB error:", err)
+		log.Printf("Notifier query error: %v", err)
 		return
 	}
 	defer rows.Close()
 
 	for rows.Next() {
-		v, err := scanVPS(rows)
-		if err != nil {
+		var id, daysLeft int
+		var name, hoster, ip, payDate, currency string
+		var amount float64
+		if err := rows.Scan(&id, &name, &hoster, &ip, &payDate, &amount, &currency, &daysLeft); err != nil {
 			continue
 		}
-		payDate, err := time.Parse("2006-01-02", v.PaymentDate)
-		if err != nil {
+
+		statusText := fmt.Sprintf("через %d дн.", daysLeft)
+		if daysLeft == 0 {
+			statusText = "СЕГОДНЯ"
+		} else if daysLeft < 0 {
+			statusText = fmt.Sprintf("ПРОСРОЧЕНО на %d дн.", -daysLeft)
+		}
+
+		title := fmt.Sprintf("Оплата VPS: %s (%s)", name, statusText)
+		msg := fmt.Sprintf("Хостер: %s\nIP: %s\nДата: %s\nСумма: %.2f %s", hoster, ip, payDate, amount, currency)
+
+		if err := sendNtfy(title, msg); err != nil {
+			log.Printf("Failed to send ntfy for server %d: %v", id, err)
 			continue
 		}
-		daysLeft := int(time.Until(payDate).Hours() / 24)
-		if daysLeft < 0 {
-			daysLeft = 0
-		}
-		if daysLeft <= warnDays && v.LastNotified != today {
-			msg := fmt.Sprintf("VPS «%s» (%s, %s) — оплата %s, %.2f. Осталось дней: %d",
-				v.Name, v.Country, v.IP, v.PaymentDate, v.Amount, daysLeft)
-			if err := sendNtfy(ntfyURL, topic, token, msg); err != nil {
-				log.Printf("ntfy error for VPS %d: %v", v.ID, err)
-			} else {
-				_, _ = db.Exec(`UPDATE vps SET last_notified=$1::date WHERE id=$2`, today, v.ID)
-				log.Printf("notification sent for VPS %d", v.ID)
-			}
-		}
+
+		_, _ = db.Exec(ctx, `UPDATE vps_servers SET last_notified = CURRENT_DATE WHERE id = $1`, id)
 	}
 }
 
-func sendNtfy(baseURL, topic, token, message string) error {
-	url := fmt.Sprintf("%s/%s", strings.TrimRight(baseURL, "/"), topic)
-	req, err := http.NewRequest("POST", url, strings.NewReader(message))
+func sendNtfy(title, message string) error {
+	ntfyURL := os.Getenv("NTFY_URL")
+	if ntfyURL == "" {
+		return fmt.Errorf("NTFY_URL not set")
+	}
+
+	req, err := http.NewRequest(http.MethodPost, ntfyURL, bytes.NewBufferString(message))
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Title", "VPS payment reminder")
+	req.Header.Set("Title", title)
 	req.Header.Set("Priority", "high")
-	req.Header.Set("Tags", "warning,money")
-	if token != "" {
+	req.Header.Set("Tags", "server,moneybag")
+
+	if token := os.Getenv("NTFY_TOKEN"); token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
+
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("ntfy returned %d", resp.StatusCode)
+		return fmt.Errorf("ntfy returned status %d", resp.StatusCode)
 	}
 	return nil
 }
