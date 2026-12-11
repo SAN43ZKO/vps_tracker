@@ -20,3 +20,6 @@ frontend/dist/
 .idea/
 .vscode/
 *.log
+
+#Docker
+docker-compose.yml
